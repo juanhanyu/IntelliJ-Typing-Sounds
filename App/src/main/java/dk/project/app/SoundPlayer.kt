@@ -5,7 +5,7 @@ package dk.project.app
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.FloatControl
+import javax.sound.sampled.LineEvent
 import java.awt.event.KeyEvent
 import kotlin.math.log10
 
@@ -25,6 +25,11 @@ class SoundPlayer {
     private val backData: ByteArray by lazy { loadSound("/sounds/back2.wav") }
     private val completeData: ByteArray by lazy { loadSound("/sounds/complete.wav") }
     private val abortedData: ByteArray by lazy { loadSound("/sounds/aborted.wav") }
+
+    // Clips are opened once and reused (see ClipPool). A few per sound so fast typing can overlap.
+    private val typingClips: ClipPool by lazy { ClipPool(typingData, 4) }
+    private val enterClips: ClipPool by lazy { ClipPool(enterData, 2) }
+    private val backClips: ClipPool by lazy { ClipPool(backData, 3) }
 
     // __________________________________________________________
     // Loads our .wav file and converts it to ByteArray for better stability
@@ -49,46 +54,40 @@ class SoundPlayer {
         // Check if sound is enabled
         if (!SettingsService.getInstance().isSoundEnabled()) return
 
-        val currentTime = System.currentTimeMillis()
+        // Key sounds are played from several coroutines at once, so guard the shared state.
+        // Only the bookkeeping is inside the lock; the audio work happens in ClipPool.
+        val pool = synchronized(this) {
+            val currentTime = System.currentTimeMillis()
 
-        // If same key is pressed
-        if (pressedKeys.contains(keyCode)) return
+            // If same key is pressed
+            if (pressedKeys.contains(keyCode)) return
 
-        // Prevent cooldown on important keys such as BACK_SPACE & ENTER.
-        val isBackOrDelete = (keyCode == KeyEvent.VK_BACK_SPACE || keyCode == KeyEvent.VK_DELETE)
-        val isEnterMarker = (keyCode == ENTER_MARKER)
-        val ignoreCooldown = isBackOrDelete || isEnterMarker
+            // Prevent cooldown on important keys such as BACK_SPACE & ENTER.
+            val isBackOrDelete = (keyCode == KeyEvent.VK_BACK_SPACE || keyCode == KeyEvent.VK_DELETE)
+            val isEnterMarker = (keyCode == ENTER_MARKER)
+            val ignoreCooldown = isBackOrDelete || isEnterMarker
 
-        if (!ignoreCooldown && currentTime - lastPlayedTime < cooldownMs) return
+            if (!ignoreCooldown && currentTime - lastPlayedTime < cooldownMs) return
 
-        lastPlayedTime = currentTime
+            lastPlayedTime = currentTime
 
-        if (!isEnterMarker) {
-            pressedKeys.add(keyCode)
-        }
+            if (!isEnterMarker) {
+                pressedKeys.add(keyCode)
+            }
 
-        // Choose correct sound file
-        val soundData = when {
-            isEnterMarker -> enterData
-            keyCode == KeyEvent.VK_ENTER -> enterData
-            isBackOrDelete -> backData
-            else -> typingData
+            // Choose correct sound
+            when {
+                isEnterMarker -> enterClips
+                keyCode == KeyEvent.VK_ENTER -> enterClips
+                isBackOrDelete -> backClips
+                else -> typingClips
+            }
         }
 
         try {
-            val audioStream = AudioSystem.getAudioInputStream(ByteArrayInputStream(soundData))
-            val clip = AudioSystem.getClip().apply {
-                open(audioStream)
-                val volumeControl = getControl(FloatControl.Type.MASTER_GAIN) as FloatControl
-
-                val baseDb = percentToDb(SettingsService.getInstance().getVolume())
-                val randomOffset = (-5..5).random()
-
-                volumeControl.value = (baseDb + randomOffset).coerceIn(volumeControl.minimum, volumeControl.maximum)
-
-                start()
-            }
-
+            val baseDb = percentToDb(SettingsService.getInstance().getVolume())
+            val randomOffset = (-5..5).random()
+            pool.play(baseDb + randomOffset)
         } catch (e: Exception) {
             e.printStackTrace()
         }
@@ -111,6 +110,8 @@ class SoundPlayer {
             val audioStream = AudioSystem.getAudioInputStream(ByteArrayInputStream(soundData))
             val clip = AudioSystem.getClip()
             clip.open(audioStream)
+            // One-off sound: release the audio line when it has finished playing
+            clip.addLineListener { event -> if (event.type == LineEvent.Type.STOP) clip.close() }
             clip.start()
         } catch (e: Exception) {
             e.printStackTrace()
@@ -119,6 +120,7 @@ class SoundPlayer {
 
     // __________________________________________________________
 
+    @Synchronized
     fun keyReleased(keyCode: Int) {
         pressedKeys.remove(keyCode)
     }
